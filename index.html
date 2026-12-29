@@ -4434,7 +4434,7 @@
             signOut, onAuthStateChanged, updateProfile, sendPasswordResetEmail
         } from "https://www.gstatic.com/firebasejs/9.17.1/firebase-auth.js";
         import {
-            getDatabase, ref, set, get, remove, push, update, onValue
+            getDatabase, ref, set, get, remove, push, update, onValue, increment, serverTimestamp
         } from "https://www.gstatic.com/firebasejs/9.17.1/firebase-database.js";
 
         const firebaseConfig = {
@@ -4455,6 +4455,16 @@
         const ROOT = "Retail";
         const businessesRef = ref(db, `${ROOT}/Businesses`);
         const usersRef = ref(db, `${ROOT}/Users`);
+        // Database rules do not allow reading a whole shop record, so read only these parts.
+        async function readShop(id) {
+            const at = k => get(ref(db, `${ROOT}/Businesses/${id}/${k}`));
+            const [n, o, mem] = await Promise.all([at('name'), at('ownerUid'), at('members')]);
+            const shop = o.exists() ? { name: n.val(), ownerUid: o.val(), members: mem.val() || {} } : null;
+            if (shop && auth.currentUser && auth.currentUser.uid === shop.ownerUid && shop.name) {
+                set(ref(db, `${ROOT}/BusinessDirectory/${id}`), { name: shop.name }).catch(() => { });
+            }
+            return { exists: () => !!shop, val: () => shop };
+        }
 
         let currentUid = null;
         let currentProfile = null;
@@ -4752,7 +4762,7 @@
             const sel = $('signupBusinessSelect');
             sel.innerHTML = '<option>Loading…</option>';
             try {
-                const snap = await get(businessesRef);
+                const snap = await get(ref(db, `${ROOT}/BusinessDirectory`));
                 if (!snap.exists()) { sel.innerHTML = '<option value="">— None yet —</option>'; bizCache = []; return; }
                 const data = snap.val() || {};
                 bizCache = Object.entries(data).map(([id, b]) => ({ id, name: b.name || 'Unnamed' }))
@@ -4842,7 +4852,7 @@
                     await update(ref(db, `${ROOT}/Businesses/${businessId}/members`), {
                         [uid]: {
                             role: 'cashier',
-                            disabled: true,
+                            disabled: true, pending: true,
                             joinedAt: nowStr()
                         }
                     });
@@ -4929,7 +4939,7 @@
                 currentProfile = snap.val();
                 const bizId = currentProfile.businessId;
 
-                const bizSnap = await get(ref(db, `${ROOT}/Businesses/${bizId}`));
+                const bizSnap = await readShop(bizId);
                 if (!bizSnap.exists()) { showAuthError('Business record missing.'); await signOut(auth); return; }
                 currentBusiness = { id: bizId, ...bizSnap.val() };
 
@@ -5644,7 +5654,7 @@
             const balance = diff < 0 ? Math.abs(diff) : 0;
 
             const record = {
-                id: 'RCP-' + Math.floor(1000 + Math.random() * 9000),
+                id: 'RCP-' + Date.now().toString(36).toUpperCase(),
                 date: nowStr(),
                 payment: currentPaymentMode,
                 subtotal: Number(sub.toFixed(2)),
@@ -5671,14 +5681,8 @@
                     const item = getItem(line.id);
                     if (!item) throw new Error(`Item missing`);
                     if (line.qty > item.available) throw new Error(`${item.name}: only ${item.available} left`);
-                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}`] = {
-                        id: item.id, name: item.name, sku: item.sku, icon: item.icon,
-                        total: item.total,
-                        sold: (item.sold || 0) + line.qty,
-                        available: item.available - line.qty,
-                        price: item.price,
-                        addedBy: item.addedBy || '', addedByUid: item.addedByUid || '', addedAt: item.addedAt || ''
-                    };
+                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/available`] = increment(-line.qty);
+                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/sold`] = increment(line.qty);
                 }
 
                 await update(ref(db), updates);
@@ -6448,29 +6452,18 @@
             };
 
             try {
-                const writes = [];
-                writes.push(set(
-                    ref(db, `${ROOT}/Businesses/${currentBusiness.id}/Restock_Invoices/${invoiceNo}`),
-                    invoice
-                ));
+                const updates = {};
+                updates[`${ROOT}/Businesses/${currentBusiness.id}/Restock_Invoices/${invoiceNo}`] = invoice;
 
                 for (const line of restockCart) {
                     const item = getItem(line.id);
                     if (!item) continue;
-                    writes.push(set(
-                        ref(db, `${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}`),
-                        {
-                            id: item.id, name: item.name, sku: item.sku, icon: item.icon,
-                            total: item.total + line.qty,
-                            sold: item.sold || 0,
-                            available: item.available + line.qty,
-                            price: line.cost,
-                            addedBy: item.addedBy || '', addedByUid: item.addedByUid || '', addedAt: item.addedAt || ''
-                        }
-                    ));
+                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/total`] = increment(line.qty);
+                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/available`] = increment(line.qty);
+                    updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/price`] = line.cost;
                 }
 
-                await Promise.all(writes);
+                await update(ref(db), updates);
 
                 restockCart = [];
                 $('restockSupplier').value = '';
@@ -6773,11 +6766,8 @@
             try {
                 const updates = {};
                 updates[`${ROOT}/Businesses/${currentBusiness.id}/Stock_Adjustments/${record.id}`] = record;
-                updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}`] = {
-                    id: item.id, name: item.name, sku: item.sku, icon: item.icon,
-                    total: newTotal, sold: item.sold || 0, available: newAvailable, price: item.price,
-                    addedBy: item.addedBy || '', addedByUid: item.addedByUid || '', addedAt: item.addedAt || ''
-                };
+                updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/total`] = increment(newTotal - item.total);
+                updates[`${ROOT}/Businesses/${currentBusiness.id}/Inventory/${item.id}/available`] = increment(newAvailable - item.available);
                 await update(ref(db), updates);
                 closeSheet('sheetAdjustStock');
                 toast(`${item.name} adjusted to ${newAvailable} units.`, 'ok');
@@ -6987,10 +6977,11 @@
 
             try {
                 const updates = {};
-                updates[`${ROOT}/Businesses/${currentBusiness.id}/Settings`] = payload;
+                Object.entries(payload).forEach(([k, v]) => { updates[`${ROOT}/Businesses/${currentBusiness.id}/Settings/${k}`] = v; });
                 if (newName !== currentBusiness.name) {
                     updates[`${ROOT}/Businesses/${currentBusiness.id}/name`] = newName;
                     updates[`${ROOT}/Users/${currentUid}/businessName`] = newName;
+                    if (currentBusiness.ownerUid === currentUid) updates[`${ROOT}/BusinessDirectory/${currentBusiness.id}/name`] = newName;
                 }
                 await update(ref(db), updates);
                 extSettings = { ...extSettings, ...payload };
@@ -7282,7 +7273,7 @@
             } else {
                 try {
                     await update(ref(db, `${ROOT}/Businesses/${currentBusiness.id}/members/${uid}`), {
-                        disabled: false,
+                        disabled: false, pending: null,
                         enabledAt: nowStr(),
                         enabledBy: currentUid
                     });
@@ -7407,10 +7398,9 @@
             if (bizWatchedId === currentBusiness.id && bizUnsub) return;
             if (bizUnsub) { try { bizUnsub(); } catch (e) { } bizUnsub = null; }
             bizWatchedId = currentBusiness.id;
-            bizUnsub = onValue(ref(db, `${ROOT}/Businesses/${currentBusiness.id}`), snap => {
-                if (!snap.exists()) return;
-                const data = snap.val();
-                currentBusiness = { id: currentBusiness.id, ...data };
+            bizUnsub = onValue(ref(db, `${ROOT}/Businesses/${currentBusiness.id}/members`), snap => {
+                if (!currentBusiness) return;
+                currentBusiness.members = snap.val() || {};
                 computeRole();
 
                 if (currentUid !== currentBusiness.ownerUid) {
@@ -8308,11 +8298,12 @@
                         flash('This transaction code has already been used.', 6000);
                         return;
                     }
-                    await set(codeRef, { businessId: bizId, transactionDate: paidOn });  // only code + date saved
+                    await set(codeRef, { businessId: bizId, transactionDate: paidOn, at: serverTimestamp() });  // only code + date saved
                     try {
                         // one atomic write: reactivate + new expiry + last payment date
                         await update(ref(db, `${ROOT}/Businesses/${bizId}`), {
                             subscription: true,
+                            'SubscriptionInfo/lastPaymentCode': code,
                             'SubscriptionInfo/expiresAt': newExpiry,
                             'SubscriptionInfo/lastPaymentAt': check.when.getTime()
                         });
