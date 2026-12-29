@@ -7156,7 +7156,7 @@
         // ============================================================
         // PERSISTENCE
         // ============================================================
-        function fbToArray(obj) { return obj ? Object.values(obj) : []; }
+        function fbToArray(obj) { return obj ? Object.values(obj).filter(Boolean) : []; }
 
         async function fbSaveInventoryItem(item) {
             if (!inventoryRef) return;
@@ -7259,31 +7259,50 @@
         // ============================================================
         // LOAD
         // ============================================================
+        // The badge follows Firebase's own connection signal.
+        let isConnected = false, watchingConnection = false, failedSections = [];
+        function showConnection() {
+            if (!isConnected) return setFbStatus('offline', 'Offline');
+            setFbStatus('online', failedSections.length ? `Online · could not load ${failedSections.join(', ')}` : 'Online');
+        }
+        function watchConnection() {
+            if (watchingConnection) return;
+            watchingConnection = true;
+            onValue(ref(db, '.info/connected'), snap => { isConnected = snap.val() === true; showConnection(); });
+        }
+
         async function loadFromFirebase() {
             setFbStatus('pending', 'Connecting…');
             try {
-                const [invSnap, salesSnap, invcSnap, adjSnap] = await Promise.all([
+                // One section failing must not blank the others or mark the app offline.
+                const names = ['Stock', 'Sales', 'Restocks', 'Adjustments'];
+                const results = await Promise.allSettled([
                     get(inventoryRef), get(salesRef), get(invoicesRef), get(adjustmentsRef)
                 ]);
+                failedSections = names.filter((n, i) => results[i].status === 'rejected');
+                results.forEach((r, i) => { if (r.status === 'rejected') console.error(`Could not load ${names[i]}:`, r.reason); });
+                const [invSnap, salesSnap, invcSnap, adjSnap] = results.map(r => r.value || { exists: () => false });
                 inventoryItems = invSnap.exists() ? fbToArray(invSnap.val()).map(normalizeInventoryRow) : [];
                 salesHistory = salesSnap.exists()
-                    ? fbToArray(salesSnap.val()).map(normalizeSaleRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(salesSnap.val()).map(normalizeSaleRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 restockInvoices = invcSnap.exists()
-                    ? fbToArray(invcSnap.val()).map(normalizeInvoiceRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(invcSnap.val()).map(normalizeInvoiceRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 stockAdjustments = adjSnap.exists()
-                    ? fbToArray(adjSnap.val()).map(normalizeAdjustmentRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(adjSnap.val()).map(normalizeAdjustmentRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 lastInventoryJson = inventorySignature(inventoryItems);
                 lastSalesJson = salesSignature(salesHistory);
                 lastInvoicesJson = invoicesSignature(restockInvoices);
                 lastAdjustmentsJson = adjustmentsSignature(stockAdjustments);
-                setFbStatus('online', realtimeAttached ? 'Connected · Live' : 'Connected');
+                watchConnection();
+                showConnection();
                 return true;
             } catch (err) {
                 console.error("Firebase load failed:", err);
-                setFbStatus('offline', 'Offline');
+                watchConnection();
+                setFbStatus('offline', 'Could not load data');
                 inventoryItems = []; salesHistory = []; restockInvoices = []; stockAdjustments = [];
                 return false;
             }
@@ -7303,11 +7322,11 @@
                 lastInventoryJson = sig;
                 applyInventoryUpdate(incoming);
                 pulseSync();
-            }, (err) => { console.error(err); setFbStatus('offline', 'Connection lost'); });
+            }, (err) => { console.error(err); });
 
             const unsubSales = onValue(salesRef, (snap) => {
                 const incoming = snap.exists()
-                    ? fbToArray(snap.val()).map(normalizeSaleRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(snap.val()).map(normalizeSaleRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 const sig = salesSignature(incoming);
                 if (sig === lastSalesJson) return;
@@ -7321,7 +7340,7 @@
 
             const unsubInvoices = onValue(invoicesRef, (snap) => {
                 const incoming = snap.exists()
-                    ? fbToArray(snap.val()).map(normalizeInvoiceRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(snap.val()).map(normalizeInvoiceRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 const sig = invoicesSignature(incoming);
                 if (sig === lastInvoicesJson) return;
@@ -7335,7 +7354,7 @@
 
             const unsubAdjustments = onValue(adjustmentsRef, (snap) => {
                 const incoming = snap.exists()
-                    ? fbToArray(snap.val()).map(normalizeAdjustmentRow).sort((a, b) => b.date.localeCompare(a.date))
+                    ? fbToArray(snap.val()).map(normalizeAdjustmentRow).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                     : [];
                 const sig = adjustmentsSignature(incoming);
                 if (sig === lastAdjustmentsJson) return;
